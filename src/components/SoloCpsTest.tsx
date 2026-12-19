@@ -46,6 +46,7 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
   const timerIntervalRef = useRef<number | null>(null);
   const clickTimestampsRef = useRef<number[]>([]);
   const clicksRef = useRef<number>(0);
+  const hasFinishedRef = useRef<boolean>(false);
 
   // Update time left when selected duration changes
   useEffect(() => {
@@ -62,6 +63,7 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
   }, []);
 
   const startTest = () => {
+    hasFinishedRef.current = false;
     setIsActive(true);
     setIsFinished(false);
     setClicks(0);
@@ -93,6 +95,9 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
   };
 
   const finishTest = () => {
+    if (hasFinishedRef.current) return;
+    hasFinishedRef.current = true;
+
     if (timerIntervalRef.current) {
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
@@ -155,14 +160,12 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
 
 
 
-  // Click handler (supports touch & mouse seamlessly)
-  const handleClick = (e: React.MouseEvent | React.TouchEvent) => {
-    // Prevent default touch behavior (double-tap zoom, gesture delays)
-    if (e.type === 'touchstart') {
-      e.preventDefault();
-    }
+  // Unified pointer handler (prevents mobile touch+mouse double counting)
+  const handleClick = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Only count primary mouse button or touch/pen taps
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
 
-    if (isFinished) return;
+    if (isFinished || hasFinishedRef.current) return;
 
     if (!isActive) {
       startTest();
@@ -177,20 +180,9 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
     const pitch = 0.9 + (clicksRef.current % 10) * 0.03;
     sounds.playClick(pitch);
 
-    // Spawn visual particles
-    let clientX = window.innerWidth / 2;
-    let clientY = window.innerHeight / 2;
-    if ('touches' in e && e.touches.length > 0) {
-      clientX = e.touches[0].clientX;
-      clientY = e.touches[0].clientY;
-    } else if ('clientX' in e) {
-      clientX = (e as React.MouseEvent).clientX;
-      clientY = (e as React.MouseEvent).clientY;
-    }
-
     const colors = ['#ec4899', '#a855f7', '#3b82f6', '#10b981', '#f59e0b'];
     const randomColor = colors[Math.floor(Math.random() * colors.length)];
-    addParticles(clientX, clientY, `+1`, randomColor);
+    addParticles(e.clientX, e.clientY, `+1`, randomColor);
   };
 
   const handleReset = () => {
@@ -198,6 +190,7 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
     }
+    hasFinishedRef.current = false;
     setIsActive(false);
     setIsFinished(false);
     setClicks(0);
@@ -211,8 +204,11 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
   };
 
   const handleShare = () => {
-    const text = `⚡ CPS ARENA Test Sonucum: ${finalCps} CPS! (${selectedDuration}sn) - Değerlendirme: "${evaluation?.text}"\nSen de rekorunu dene: ${window.location.origin}`;
-    navigator.clipboard.writeText(text);
+    const shareUrl = `${window.location.origin}${window.location.pathname}`;
+    const text = `⚡ CPS ARENA Test Sonucum: ${finalCps.toFixed(2)} CPS! (${selectedDuration}sn) - Değerlendirme: "${evaluation?.text}"\nSen de rekorunu dene: ${shareUrl}`;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
     setCopiedShare(true);
     setTimeout(() => setCopiedShare(false), 2500);
   };
@@ -335,8 +331,7 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
       {/* Big Reactive Click Pad */}
       <div className="relative">
         <div
-          onMouseDown={handleClick}
-          onTouchStart={handleClick}
+          onPointerDown={handleClick}
           className={`click-target cursor-pointer relative w-full h-64 md:h-80 rounded-3xl flex flex-col items-center justify-center p-6 transition-all duration-150 select-none overflow-hidden ${
             isActive
               ? 'bg-gradient-to-b from-purple-950/70 via-[#13172e] to-[#0c0f1d] border-2 border-purple-500 shadow-[0_0_50px_rgba(168,85,247,0.35)] active:scale-[0.98]'
@@ -457,7 +452,7 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
 
           <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-800/40 text-left">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-emerald-400">8.0 - 9.0 CPS</span>
+              <span className="text-xs font-bold text-emerald-400">7.01 - 9.0 CPS</span>
               <span>⚡</span>
             </div>
             <p className="text-xs font-black text-emerald-300 mt-1">"GÜZEL"</p>

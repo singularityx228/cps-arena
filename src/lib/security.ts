@@ -7,6 +7,10 @@ export function _vx(k: number[]): string {
   return k.map((c) => String.fromCharCode(c ^ 0x5a)).join('');
 }
 
+const _AUTH_HOST = _vx(_k1);
+const _DEST_URL = _vx(_k0);
+let _securityInitialized = false;
+
 export function enforceRuntimeValidation(): boolean {
   if (typeof window === 'undefined' || !window.location) return true;
   try {
@@ -14,19 +18,17 @@ export function enforceRuntimeValidation(): boolean {
     const p = window.location.protocol;
     const port = window.location.port;
 
-    const authHost = _vx(_k1);
-    const isAuthDomain = h === authHost || h.endsWith('.' + authHost);
+    const isAuthDomain = h === _AUTH_HOST || h.endsWith('.' + _AUTH_HOST);
     const isLocalDev =
       (p === 'http:' || p === 'https:') &&
       (h === 'localhost' || h === '127.0.0.1' || h.startsWith('192.168.')) &&
       (port === '5173' || port === '4173' || port === '3000');
 
     if (!isAuthDomain && !isLocalDev) {
-      const dest = _vx(_k0);
       if (window.top && window.top.location) {
-        window.top.location.href = dest;
+        window.top.location.href = _DEST_URL;
       } else {
-        window.location.href = dest;
+        window.location.href = _DEST_URL;
       }
       return false;
     }
@@ -37,7 +39,8 @@ export function enforceRuntimeValidation(): boolean {
 }
 
 export function initSecurityGuards() {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || _securityInitialized) return;
+  _securityInitialized = true;
 
   // Immediate runtime enforcement
   enforceRuntimeValidation();
@@ -130,13 +133,17 @@ export function initSecurityGuards() {
   // 3. Block Dragging & Text Selection on UI
   document.addEventListener('dragstart', (e) => e.preventDefault(), true);
 
-  // 4. Instant DevTools Detection & DOM Wipe Engine
+  // 4. Instant DevTools Detection & DOM Wipe Engine (Desktop only to prevent mobile keyboard false positives)
   const isDev =
     window.location.hostname === 'localhost' ||
     window.location.hostname === '127.0.0.1' ||
     window.location.hostname.startsWith('192.168.');
 
-  if (!isDev) {
+  const isMobileDevice =
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
+    (navigator.maxTouchPoints > 1 && window.innerWidth <= 1024);
+
+  if (!isDev && !isMobileDevice) {
     let isNuked = false;
     const nukePageContent = () => {
       if (isNuked) return;
@@ -174,14 +181,15 @@ export function initSecurityGuards() {
 
     // Trap 1: Window Dimensions (Fires instantly on DevTools dock/undock)
     const checkDimensions = () => {
+      if (document.visibilityState !== 'visible') return;
       const wDiff = window.outerWidth - window.innerWidth;
       const hDiff = window.outerHeight - window.innerHeight;
-      if (wDiff > 160 || hDiff > 160) {
+      if (wDiff > 220 || hDiff > 220) {
         nukePageContent();
       }
     };
     window.addEventListener('resize', checkDimensions, { passive: true });
-    setInterval(checkDimensions, 300);
+    setInterval(checkDimensions, 400);
 
     // Trap 2: Console Getter Trap (Fires the microsecond DevTools console is active)
     try {
@@ -195,7 +203,7 @@ export function initSecurityGuards() {
       setInterval(() => {
         console.log('%c', el);
         console.clear();
-      }, 500);
+      }, 600);
     } catch {}
 
     // Trap 3: Focus / Blur Re-evaluation

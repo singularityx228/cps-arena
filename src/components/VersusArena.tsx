@@ -45,6 +45,8 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   // Matchmaking Queue System
   // ----------------------------------------------------
   const handleEnterQueue = () => {
+    if (isQueueActive) return;
+    handleLeaveQueue();
     sounds.playClick();
     setIsQueueActive(true);
     setQueueTime(0);

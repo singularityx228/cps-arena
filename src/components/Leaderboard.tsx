@@ -4,7 +4,7 @@ import { Trophy, Clock, History, RefreshCw, Zap, Flame, Crown, Award } from 'luc
 
 import type { UserProfile, SoloScoreRecord } from '../types';
 import { getEvaluation } from '../types';
-import { getSoloHistory, getCachedLeaderboard, type GlobalLeaderboardRecord } from '../lib/storage';
+import { getSoloHistory, getCachedLeaderboard, safeMergeLeaderboardRecords, type GlobalLeaderboardRecord } from '../lib/storage';
 import { getSupabaseClient } from '../lib/supabase';
 import { globalLeaderboardService } from '../lib/realtime';
 
@@ -17,9 +17,15 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({ user }) => {
   const [topScores, setTopScores] = useState<GlobalLeaderboardRecord[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [connStatus, setConnStatus] = useState<{ connected: boolean; primary: boolean; backup: boolean }>({
+    connected: false,
+    primary: false,
+    backup: false,
+  });
 
   const refreshScores = async () => {
     setIsRefreshing(true);
+    setConnStatus(globalLeaderboardService.getConnectionStatus());
     globalLeaderboardService.requestPeerSync();
     const localCached = getCachedLeaderboard();
 
@@ -37,6 +43,7 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({ user }) => {
 
         if (!error && data && data.length > 0) {
           supabaseScores = data;
+          safeMergeLeaderboardRecords(data);
         }
       } catch {
         // ignore
@@ -250,9 +257,13 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({ user }) => {
           </div>
 
           <div className="mt-4 pt-3 border-t border-gray-800/80 flex items-center justify-between text-[11px] text-gray-400">
-            <span className="flex items-center space-x-1 text-emerald-400">
+            <span className={`flex items-center space-x-1 ${connStatus.connected ? 'text-emerald-400' : 'text-amber-400'}`}>
               <Zap className="w-3.5 h-3.5" />
-              <span>Gerçek Zamanlı Global Sıralama</span>
+              <span>
+                {connStatus.connected
+                  ? `Canlı Senkron (${connStatus.primary && connStatus.backup ? '2/2 Sunucu' : '1/2 Sunucu'})`
+                  : 'Bulut Sunucusuna Bağlanılıyor...'}
+              </span>
             </span>
             <span>{topScores.length} Rekor</span>
           </div>

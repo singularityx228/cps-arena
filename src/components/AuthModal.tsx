@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { User, X, Check, LogIn, UserPlus, ShieldCheck, AlertCircle, LogOut } from 'lucide-react';
 import { registerUser, loginUser, logoutUser, changeUsernameWithPassword } from '../lib/storage';
 import type { UserProfile } from '../types';
@@ -28,6 +28,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setError('');
+      setSuccessMsg('');
+      setPassword('');
+      setNewUsername('');
+      setTab(!currentUser.id.startsWith('guest_') ? 'change_name' : 'register');
+    }
+  }, [isOpen, currentUser.id]);
 
   if (!isOpen) return null;
 

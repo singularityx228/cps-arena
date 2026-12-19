@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { Navbar } from './components/Navbar';
 import { SoloCpsTest } from './components/SoloCpsTest';
 import { VersusArena } from './components/VersusArena';
@@ -9,7 +9,6 @@ import { ClickEffects } from './components/ClickEffects';
 import type { ClickParticle } from './components/ClickEffects';
 import { getOrCreateUserProfile } from './lib/storage';
 import { sounds } from './lib/sounds';
-import { initSecurityGuards } from './lib/security';
 import type { UserProfile } from './types';
 
 export function App() {
@@ -20,21 +19,16 @@ export function App() {
   const [isSupabaseModalOpen, setIsSupabaseModalOpen] = useState<boolean>(false);
   const [particles, setParticles] = useState<ClickParticle[]>([]);
 
-  // Initialize Anti-Inspect / Anti-DevTools Security Guards
-  useEffect(() => {
-    initSecurityGuards();
-  }, []);
-
   // Sound toggle handler
   const handleToggleSound = () => {
     const newState = sounds.toggleSound();
     setSoundEnabled(newState);
   };
 
-  // Global Particle Trigger
+  // Global Particle Trigger (capped at 24 active particles for smooth 60fps on mobile)
   const addParticles = (x: number, y: number, text: string, color: string) => {
     const id = Date.now() + Math.random();
-    setParticles((prev) => [...prev, { id, x, y, text, color }]);
+    setParticles((prev) => [...prev.slice(-23), { id, x, y, text, color }]);
     setTimeout(() => {
       setParticles((prev) => prev.filter((p) => p.id !== id));
     }, 600);

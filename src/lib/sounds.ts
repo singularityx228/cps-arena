@@ -10,7 +10,6 @@ class SoundController {
   }
 
   private initCtx() {
-    enforceRuntimeValidation();
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
@@ -19,7 +18,7 @@ class SoundController {
     }
 
     if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume();
+      this.ctx.resume().catch(() => {});
     }
   }
 

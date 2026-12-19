@@ -1,4 +1,5 @@
 import type { UserProfile, SoloScoreRecord } from '../types';
+import { getEvaluation } from '../types';
 import { enforceRuntimeValidation } from './security';
 
 
@@ -65,14 +66,20 @@ export function getCachedLeaderboard(): GlobalLeaderboardRecord[] {
     const localUsers = getAllUsers();
     const map = new Map<string, GlobalLeaderboardRecord>();
     
-    // Add cached
+    // Add cached (sanitize corrupted/NaN records)
     for (const c of cached) {
-      map.set(c.username.toLowerCase(), c);
+      if (c && c.username && Number.isFinite(Number(c.cps)) && Number(c.cps) > 0) {
+        map.set(c.username.toLowerCase(), {
+          ...c,
+          cps: Number(Number(c.cps).toFixed(2)),
+          duration: Number(c.duration) > 0 ? Number(c.duration) : 5,
+        });
+      }
     }
     
     // Add local users
     for (const u of localUsers) {
-      if (u.highScoreCps > 0) {
+      if (u.highScoreCps > 0 && Number.isFinite(u.highScoreCps)) {
         const existing = map.get(u.username.toLowerCase());
         if (!existing || u.highScoreCps > existing.cps) {
           map.set(u.username.toLowerCase(), {
@@ -80,7 +87,7 @@ export function getCachedLeaderboard(): GlobalLeaderboardRecord[] {
             username: u.username,
             cps: u.highScoreCps,
             duration: 5,
-            tier_text: u.highScoreCps >= 13 ? 'I AM BETTER' : u.highScoreCps >= 9.01 ? 'AFERİN LA' : u.highScoreCps >= 8 ? 'GÜZEL' : 'ÇIK SİTEDEN BİR DAHA GELME',
+            tier_text: getEvaluation(u.highScoreCps).text,
             created_at: u.createdAt || new Date().toISOString(),
           });
         }
@@ -117,16 +124,19 @@ export function safeMergeLeaderboardRecords(incoming: GlobalLeaderboardRecord[])
 
   // 2. Incoming
   for (const r of incoming) {
-    if (r && r.username) {
-      const key = r.username.toLowerCase();
+    const numericCps = Number(r?.cps);
+    if (r && r.username && Number.isFinite(numericCps) && numericCps > 0 && numericCps <= 200) {
+      const cleanName = String(r.username).trim();
+      if (!cleanName) continue;
+      const key = cleanName.toLowerCase();
       const existing = map.get(key);
-      if (!existing || Number(r.cps) >= Number(existing.cps)) {
+      if (!existing || numericCps >= Number(existing.cps)) {
         map.set(key, {
           id: r.id || existing?.id || 'rec_' + Math.random().toString(36).substring(2, 9),
-          username: r.username,
-          cps: Number(r.cps),
-          duration: Number(r.duration) || 5,
-          tier_text: r.tier_text || (r.cps >= 13 ? 'I AM BETTER' : r.cps >= 9.01 ? 'AFERİN LA' : r.cps >= 8 ? 'GÜZEL' : 'ÇIK SİTEDEN BİR DAHA GELME'),
+          username: cleanName,
+          cps: Number(numericCps.toFixed(2)),
+          duration: Number(r.duration) > 0 ? Number(r.duration) : 5,
+          tier_text: r.tier_text || getEvaluation(numericCps).text,
           created_at: r.created_at || new Date().toISOString(),
         });
       }
@@ -436,12 +446,17 @@ export function getSoloHistory(): SoloScoreRecord[] {
   }
 }
 
-export function recordMatchResult(won: boolean, clicks: number, cps: number): UserProfile {
+export function recordMatchResult(
+  outcome: 'win' | 'loss' | 'tie',
+  clicks: number,
+  cps: number,
+  duration: number = 5
+): UserProfile {
   const profile = getOrCreateUserProfile();
   profile.matchesPlayed += 1;
-  if (won) {
+  if (outcome === 'win') {
     profile.matchesWon += 1;
-  } else {
+  } else if (outcome === 'loss') {
     profile.matchesLost += 1;
   }
   profile.totalClicks += clicks;
@@ -454,20 +469,20 @@ export function recordMatchResult(won: boolean, clicks: number, cps: number): Us
   const idx = users.findIndex((u) => u.id === profile.id);
   if (idx !== -1) {
     users[idx].matchesPlayed += 1;
-    if (won) users[idx].matchesWon += 1;
-    else users[idx].matchesLost += 1;
+    if (outcome === 'win') users[idx].matchesWon += 1;
+    else if (outcome === 'loss') users[idx].matchesLost += 1;
     users[idx].totalClicks += clicks;
     if (cps > users[idx].highScoreCps) users[idx].highScoreCps = profile.highScoreCps;
     saveAllUsers(users);
   }
 
-  if (cps > 0) {
+  if (cps > 0 && Number.isFinite(cps)) {
     saveLeaderboardRecord({
       id: profile.id,
       username: profile.username,
       cps: Number(cps.toFixed(2)),
-      duration: 5,
-      tier_text: cps >= 13 ? 'I AM BETTER' : cps >= 9.01 ? 'AFERİN LA' : cps >= 8 ? 'GÜZEL' : 'ÇIK SİTEDEN BİR DAHA GELME',
+      duration: duration > 0 ? duration : 5,
+      tier_text: getEvaluation(cps).text,
       created_at: new Date().toISOString(),
     });
   }

@@ -74,14 +74,22 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
     reason: string;
   } | null>(null);
 
-  // Precise timing refs
+  // Precise timing & fresh-state refs (eliminates stale closures in intervals/network handlers)
   const myStartTimeRef = useRef<number | null>(null);
   const myClicksRef = useRef<number>(0);
+  const myCpsRef = useRef<number>(0);
+  const matchDurationRef = useRef<number>(match.duration);
+  const hasMyMatchStartedRef = useRef<boolean>(false);
+  const hasMyMatchFinishedRef = useRef<boolean>(false);
+  const isTimedOutRef = useRef<boolean>(false);
+  const isMatchOverRef = useRef<boolean>(false);
+  const lastClickBroadcastRef = useRef<number>(0);
   const myTimerRef = useRef<number | null>(null);
   const startWindowTimerRef = useRef<number | null>(null);
   const foundCountdownIntervalRef = useRef<number | null>(null);
   const engineRef = useRef<UniversalMatchEngine | null>(null);
   const botClickTimerRef = useRef<number | null>(null);
+  const botStartTimeoutRef = useRef<number | null>(null);
 
   // 1. Initialize Universal Match Engine
   useEffect(() => {
@@ -95,6 +103,7 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
           onOpponentConnected: (opp, syncedDuration) => {
             setOpponent(opp);
             if (syncedDuration && syncedDuration > 0) {
+              matchDurationRef.current = syncedDuration;
               setMatchDuration(syncedDuration);
               setMyTimeRemaining(syncedDuration);
             }
@@ -142,6 +151,7 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
       if (startWindowTimerRef.current) clearInterval(startWindowTimerRef.current);
       if (myTimerRef.current) clearInterval(myTimerRef.current);
       if (botClickTimerRef.current) clearInterval(botClickTimerRef.current);
+      if (botStartTimeoutRef.current) clearTimeout(botStartTimeoutRef.current);
       engineRef.current?.disconnect();
     };
   }, []);
@@ -192,8 +202,8 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
     }, 50);
 
     if (isBotMatch) {
-      const botDelay = 800 + Math.random() * 3000;
-      setTimeout(() => {
+      const botDelay = 800 + Math.random() * 2500;
+      botStartTimeoutRef.current = window.setTimeout(() => {
         startBotClicking();
       }, botDelay);
     }
@@ -204,14 +214,15 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
     setOpponent((prev) => (prev ? { ...prev, hasStarted: true } : null));
     const targetBotCps = 8.0 + Math.random() * 5.5;
     const botIntervalMs = 1000 / targetBotCps;
+    const duration = matchDurationRef.current;
     let botClicks = 0;
     const botStart = performance.now();
 
     botClickTimerRef.current = window.setInterval(() => {
       const elapsedSec = (performance.now() - botStart) / 1000;
-      if (elapsedSec >= matchDuration) {
+      if (elapsedSec >= duration) {
         if (botClickTimerRef.current) clearInterval(botClickTimerRef.current);
-        const finalBotCps = Number((botClicks / matchDuration).toFixed(2));
+        const finalBotCps = Number((botClicks / duration).toFixed(2));
         setOpponent((prev) =>
           prev
             ? {
@@ -245,7 +256,10 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
       startWindowTimerRef.current = null;
     }
 
-    if (!hasMyMatchStarted) {
+    if (!hasMyMatchStartedRef.current && !hasMyMatchFinishedRef.current) {
+      isTimedOutRef.current = true;
+      hasMyMatchFinishedRef.current = true;
+      myCpsRef.current = 0;
       setIsTimedOut(true);
       setHasMyMatchFinished(true);
       sounds.playDefeat();
@@ -255,23 +269,27 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
 
   // Start My Match on First Click
   const startMyMatch = () => {
+    if (hasMyMatchStartedRef.current) return;
     if (startWindowTimerRef.current) {
       clearInterval(startWindowTimerRef.current);
       startWindowTimerRef.current = null;
     }
 
+    hasMyMatchStartedRef.current = true;
     setHasMyMatchStarted(true);
     myStartTimeRef.current = performance.now();
     engineRef.current?.broadcastPlayerStart(Date.now());
 
     myTimerRef.current = window.setInterval(() => {
       if (!myStartTimeRef.current) return;
+      const duration = matchDurationRef.current;
       const elapsed = (performance.now() - myStartTimeRef.current) / 1000;
-      const remaining = Math.max(0, matchDuration - elapsed);
+      const remaining = Math.max(0, duration - elapsed);
       setMyTimeRemaining(remaining);
 
-      if (elapsed > 0.2) {
+      if (elapsed > 0.15) {
         const curCps = Number((myClicksRef.current / elapsed).toFixed(2));
+        myCpsRef.current = curCps;
         setMyCps(curCps);
       }
 
@@ -283,13 +301,18 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
 
   // Finish My Match
   const finishMyMatch = () => {
+    if (hasMyMatchFinishedRef.current) return;
+    hasMyMatchFinishedRef.current = true;
+
     if (myTimerRef.current) {
       clearInterval(myTimerRef.current);
       myTimerRef.current = null;
     }
 
+    const duration = matchDurationRef.current;
     const finalTotalClicks = myClicksRef.current;
-    const finalCalculatedCps = Number((finalTotalClicks / matchDuration).toFixed(2));
+    const finalCalculatedCps = Number((finalTotalClicks / duration).toFixed(2));
+    myCpsRef.current = finalCalculatedCps;
     setMyCps(finalCalculatedCps);
     setMyTimeRemaining(0);
     setHasMyMatchFinished(true);
@@ -305,7 +328,8 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
   }, [hasMyMatchFinished, opponent?.hasFinished, opponent?.timedOut, isTimedOut]);
 
   const evaluateWinner = () => {
-    if (isMatchOver || !opponent) return;
+    if (isMatchOverRef.current || !opponent) return;
+    isMatchOverRef.current = true;
     setIsMatchOver(true);
     setPhase('finished');
 
@@ -313,12 +337,15 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
     let winnerName = '';
     let isTie = false;
     let reason = '';
+    const myTimedOut = isTimedOutRef.current;
+    const myFinalCps = myCpsRef.current;
+    const oppFinalCps = opponent.cps;
 
-    if (isTimedOut && opponent.timedOut) {
+    if (myTimedOut && opponent.timedOut) {
       winnerName = 'Kimse';
       isTie = true;
       reason = 'Her iki oyuncu da 10 saniye içinde başlamadı!';
-    } else if (isTimedOut) {
+    } else if (myTimedOut) {
       winnerId = opponent.id;
       winnerName = opponent.username;
       reason = `${currentUser.username} 10 saniye içinde başlamadığı için hükmen kaybetti!`;
@@ -326,28 +353,24 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
       winnerId = currentUser.id;
       winnerName = currentUser.username;
       reason = `Rakip 10 saniyede başlamadığı için hükmen kazandın!`;
+    } else if (myFinalCps > oppFinalCps) {
+      winnerId = currentUser.id;
+      winnerName = currentUser.username;
+      reason = `${myFinalCps.toFixed(2)} CPS > ${oppFinalCps.toFixed(2)} CPS (${(myFinalCps - oppFinalCps).toFixed(2)} CPS farkla kazandın!)`;
+    } else if (oppFinalCps > myFinalCps) {
+      winnerId = opponent.id;
+      winnerName = opponent.username;
+      reason = `${oppFinalCps.toFixed(2)} CPS > ${myFinalCps.toFixed(2)} CPS (${(oppFinalCps - myFinalCps).toFixed(2)} CPS farkla rakip kazandı)`;
     } else {
-      const myFinalCps = myCps;
-      const oppFinalCps = opponent.cps;
-
-      if (myFinalCps > oppFinalCps) {
-        winnerId = currentUser.id;
-        winnerName = currentUser.username;
-        reason = `${myFinalCps.toFixed(2)} CPS > ${oppFinalCps.toFixed(2)} CPS (${(myFinalCps - oppFinalCps).toFixed(2)} CPS farkla kazandın!)`;
-      } else if (oppFinalCps > myFinalCps) {
-        winnerId = opponent.id;
-        winnerName = opponent.username;
-        reason = `${oppFinalCps.toFixed(2)} CPS > ${myFinalCps.toFixed(2)} CPS (${(oppFinalCps - myFinalCps).toFixed(2)} CPS farkla rakip kazandı)`;
-      } else {
-        isTie = true;
-        winnerName = 'Berabere!';
-        reason = `İki oyuncu da tam olarak ${myFinalCps.toFixed(2)} CPS yaptı!`;
-      }
+      isTie = true;
+      winnerName = 'Berabere!';
+      reason = `İki oyuncu da tam olarak ${myFinalCps.toFixed(2)} CPS yaptı!`;
     }
 
     setWinnerInfo({ winnerId, winnerName, isTie, reason });
 
     const iWon = winnerId === currentUser.id;
+    const outcome: 'win' | 'loss' | 'tie' = iWon ? 'win' : isTie ? 'tie' : 'loss';
     if (iWon) {
       sounds.playVictory();
       confetti({
@@ -359,20 +382,18 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
       sounds.playDefeat();
     }
 
-    const updated = recordMatchResult(iWon, myClicksRef.current, myCps);
+    const updated = recordMatchResult(outcome, myClicksRef.current, myFinalCps, matchDurationRef.current);
     onUserUpdate(updated);
   };
 
-  // Click Handler
-  const handleUserClick = (e: React.MouseEvent | React.TouchEvent) => {
-    if (e.type === 'touchstart') {
-      e.preventDefault();
-    }
+  // Unified pointer handler (prevents mobile touch+mouse double counting & throttles live network updates)
+  const handleUserClick = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
 
     if (phase === 'waiting' || phase === 'found_countdown') return;
-    if (hasMyMatchFinished || isTimedOut) return;
+    if (hasMyMatchFinishedRef.current || isTimedOutRef.current) return;
 
-    if (!hasMyMatchStarted) {
+    if (!hasMyMatchStartedRef.current) {
       startMyMatch();
     }
 
@@ -380,23 +401,24 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
     setMyClicks(myClicksRef.current);
     sounds.playClick(1.0 + (myClicksRef.current % 10) * 0.04);
 
-    engineRef.current?.broadcastPlayerClicks(myClicksRef.current, myCps);
+    // Compute live CPS accurately and throttle live MQTT updates (~12/sec max)
+    const now = performance.now();
+    const elapsedSec = myStartTimeRef.current ? Math.max(0.05, (now - myStartTimeRef.current) / 1000) : 0.05;
+    const liveCpsVal = Number((myClicksRef.current / elapsedSec).toFixed(2));
+    myCpsRef.current = liveCpsVal;
 
-    let clientX = window.innerWidth / 3;
-    let clientY = window.innerHeight / 2;
-    if ('touches' in e && e.touches.length > 0) {
-      clientX = e.touches[0].clientX;
-      clientY = e.touches[0].clientY;
-    } else if ('clientX' in e) {
-      clientX = (e as React.MouseEvent).clientX;
-      clientY = (e as React.MouseEvent).clientY;
+    if (now - lastClickBroadcastRef.current >= 80) {
+      lastClickBroadcastRef.current = now;
+      engineRef.current?.broadcastPlayerClicks(myClicksRef.current, liveCpsVal);
     }
 
-    addParticles(clientX, clientY, `+1`, '#f43f5e');
+    addParticles(e.clientX, e.clientY, `+1`, '#f43f5e');
   };
 
   const copyRoomCode = () => {
-    navigator.clipboard.writeText(match.roomId);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(match.roomId).catch(() => {});
+    }
     setCopiedCode(true);
     setTimeout(() => setCopiedCode(false), 2000);
   };
@@ -584,8 +606,7 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
 
             {/* My Click Pad */}
             <div
-              onMouseDown={handleUserClick}
-              onTouchStart={handleUserClick}
+              onPointerDown={handleUserClick}
               className={`click-target cursor-pointer w-full h-44 rounded-2xl flex flex-col items-center justify-center p-4 transition-all select-none ${
                 phase === 'found_countdown'
                   ? 'bg-[#181c35]/40 border border-gray-700 opacity-60 cursor-not-allowed'
