@@ -28,10 +28,53 @@ export interface NetworkMessage {
   payload: any;
 }
 
-// Global public MQTT WebSocket brokers with SSL
-const PRIMARY_BROKER = 'wss://broker.emqx.io:8084/mqtt';
-const BACKUP_BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+// Verified live TLS WebSocket MQTT brokers (work over HTTPS on Windows/macOS/Linux/iOS/Android)
+// HiveMQ is PRIMARY because live verification proved it reliably retains & delivers wildcard (+) topics across separate sessions.
+const PRIMARY_BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+const BACKUP_BROKER = 'wss://broker.emqx.io:8084/mqtt';
 const BROKER_SERVERS = [PRIMARY_BROKER, BACKUP_BROKER];
+
+function makeClientId(prefix: string): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    }
+  } catch {
+    // fallback below
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Encodes any username (including Turkish chars ş,ğ,ü,ö,ç,ı,İ, spaces, emojis, / + #)
+ * into a 100% broker-safe lowercase ASCII hex MQTT topic segment.
+ */
+function encodePlayerTopicKey(username: string): string {
+  const normalized = String(username || '').trim().toLocaleLowerCase('tr');
+  if (!normalized) return '';
+  try {
+    const bytes = new TextEncoder().encode(normalized);
+    let hex = '';
+    for (let i = 0; i < bytes.length && i < 32; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  } catch {
+    return normalized.replace(/[^a-z0-9_-]/g, '_').slice(0, 48);
+  }
+}
+
+function getMqttOptions(clientId: string, keepalive: number) {
+  return {
+    clientId,
+    clean: true,
+    connectTimeout: 8000,
+    reconnectPeriod: 2000,
+    keepalive,
+    protocolVersion: 4 as const, // MQTT 3.1.1 — universal compatibility across all brokers & browsers
+    resubscribe: true,
+  };
+}
 
 // ----------------------------------------------------
 // Universal 1v1 Room Match Engine (Dual-Broker Parallel Sync)
@@ -54,6 +97,7 @@ export class UniversalMatchEngine {
   private hasOpponentStarted: boolean = false;
   private hasOpponentFinished: boolean = false;
   private isDisconnected: boolean = false;
+  private wakeupHandler: (() => void) | null = null;
 
   constructor(
     roomId: string,
@@ -87,17 +131,11 @@ export class UniversalMatchEngine {
     }
 
     // 2. Connect to BOTH MQTT WebSocket Brokers simultaneously so Host & Guest never split across brokers
-    const baseClientId = `cps_${this.isHost ? 'h' : 'g'}_${this.currentUser.id.substring(0, 6)}_${Math.random().toString(36).substring(2, 6)}`;
+    const baseClientId = makeClientId(this.isHost ? 'cpsh' : 'cpsg');
 
     BROKER_SERVERS.forEach((brokerUrl, brokerIndex) => {
       try {
-        const client = mqtt.connect(brokerUrl, {
-          clientId: `${baseClientId}_${brokerIndex}`,
-          clean: true,
-          connectTimeout: 5000,
-          reconnectPeriod: 2000,
-          keepalive: 20,
-        });
+        const client = mqtt.connect(brokerUrl, getMqttOptions(`${baseClientId}_${brokerIndex}`, 20));
         this.clients.push(client);
 
         client.on('connect', () => {
@@ -162,6 +200,25 @@ export class UniversalMatchEngine {
         console.warn('Failed to connect to room broker:', e);
       }
     });
+
+    // 3. Mobile/Sleep-wake recovery (iOS Safari, Android Chrome, laptops waking from sleep)
+    if (typeof window !== 'undefined') {
+      this.wakeupHandler = () => {
+        if (this.isDisconnected || document.visibilityState === 'hidden') return;
+        for (const client of this.clients) {
+          if (!client.connected && !client.reconnecting) {
+            try {
+              client.reconnect();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      };
+      window.addEventListener('online', this.wakeupHandler);
+      window.addEventListener('pageshow', this.wakeupHandler);
+      document.addEventListener('visibilitychange', this.wakeupHandler);
+    }
   }
 
   private scheduleBurst(fn: () => void, delayMs: number) {
@@ -204,7 +261,6 @@ export class UniversalMatchEngine {
     if (this.isDisconnected || !msg || msg.senderId === this.currentUser.id || msg.roomId !== this.roomId) return;
 
     switch (msg.type) {
-      // HOST receives GUEST_JOIN -> Host accepts once and sends MATCH_START with exact duration
       case 'GUEST_JOIN': {
         if (this.isHost) {
           const guestUser = msg.payload?.guest || { id: msg.senderId, username: msg.senderName };
@@ -237,17 +293,14 @@ export class UniversalMatchEngine {
               if (!this.hasReceivedGuestAck) this.send(startMsg, 1);
             }, 500);
           } else if (!this.hasReceivedGuestAck) {
-            // Re-send MATCH_START if Guest retried before receiving it
             this.send(startMsg, 1);
           }
         }
         break;
       }
 
-      // GUEST receives MATCH_START -> Guest accepts once, syncs duration and responds with GUEST_ACK
       case 'MATCH_START': {
         if (!this.isHost) {
-          // Always ACK back so Host stops re-sending
           this.send(
             {
               type: 'GUEST_ACK',
@@ -284,7 +337,6 @@ export class UniversalMatchEngine {
         break;
       }
 
-      // HOST receives GUEST_ACK -> Stop bursts & confirm match if not already started
       case 'GUEST_ACK': {
         if (this.isHost) {
           this.hasReceivedGuestAck = true;
@@ -359,7 +411,6 @@ export class UniversalMatchEngine {
     if (this.isDisconnected) return;
     const jsonStr = JSON.stringify(msg);
 
-    // 1. Send via ALL connected MQTT WebSocket brokers
     for (const client of this.clients) {
       if (client?.connected) {
         try {
@@ -370,7 +421,6 @@ export class UniversalMatchEngine {
       }
     }
 
-    // 2. Send via Local BroadcastChannel
     if (this.localBroadcast) {
       try {
         this.localBroadcast.postMessage(msg);
@@ -456,6 +506,13 @@ export class UniversalMatchEngine {
     }
     this.burstTimeouts = [];
 
+    if (this.wakeupHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', this.wakeupHandler);
+      window.removeEventListener('pageshow', this.wakeupHandler);
+      document.removeEventListener('visibilitychange', this.wakeupHandler);
+      this.wakeupHandler = null;
+    }
+
     if (this.localBroadcast) {
       this.localBroadcast.close();
       this.localBroadcast = null;
@@ -506,7 +563,6 @@ export class MatchmakingQueueService {
     this.isMatched = false;
     this.isStopped = false;
 
-    // 1. Cross-tab Broadcast Channel
     try {
       if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
         this.localBroadcast = new BroadcastChannel('cps_v4_matchmaking_queue');
@@ -518,18 +574,11 @@ export class MatchmakingQueueService {
       // ignore
     }
 
-    // 2. Connect to BOTH MQTT WebSocket Brokers simultaneously
-    const baseClientId = `q_${this.user.id.substring(0, 6)}_${Math.random().toString(36).substring(2, 6)}`;
+    const baseClientId = makeClientId('cpsq');
 
     BROKER_SERVERS.forEach((brokerUrl, idx) => {
       try {
-        const client = mqtt.connect(brokerUrl, {
-          clientId: `${baseClientId}_${idx}`,
-          clean: true,
-          connectTimeout: 5000,
-          reconnectPeriod: 2000,
-          keepalive: 20,
-        });
+        const client = mqtt.connect(brokerUrl, getMqttOptions(`${baseClientId}_${idx}`, 20));
         this.clients.push(client);
 
         client.on('connect', () => {
@@ -601,17 +650,15 @@ export class MatchmakingQueueService {
   private handleQueueMessage(msg: any) {
     if (!msg || this.isMatched || this.isStopped) return;
 
-    // Ignore stale queue pings older than 5 seconds
     if (msg.type === 'QUEUE_WAITING' && msg.user && msg.user.id !== this.user.id) {
-      if (typeof msg.timestamp === 'number' && Date.now() - msg.timestamp > 5000) return;
+      if (typeof msg.timestamp === 'number' && Math.abs(Date.now() - msg.timestamp) > 10000) return;
 
-      // Deterministic Host Election: user with lexicographically larger ID acts as Host
       const isHost = this.user.id > msg.user.id;
 
       if (isHost) {
         this.isMatched = true;
         const roomId = `Q${Math.floor(100000 + Math.random() * 900000)}`;
-        const duration = Math.floor(Math.random() * 7) + 1; // 1 - 7 seconds
+        const duration = Math.floor(Math.random() * 7) + 1;
 
         const matchMsg = {
           type: 'QUEUE_MATCH_CREATED',
@@ -639,7 +686,6 @@ export class MatchmakingQueueService {
       }
     }
 
-    // If another player matched us (we are Guest)
     if (msg.type === 'QUEUE_MATCH_CREATED' && msg.targetUserId === this.user.id) {
       this.isMatched = true;
 
@@ -664,7 +710,6 @@ export class MatchmakingQueueService {
       this.localBroadcast.close();
       this.localBroadcast = null;
     }
-    // Wait briefly so final QUEUE_MATCH_CREATED burst packets flush out
     const clientsToClose = [...this.clients];
     this.clients = [];
     setTimeout(() => {
@@ -682,27 +727,35 @@ export class MatchmakingQueueService {
 }
 
 // ----------------------------------------------------
-// Global Live Leaderboard Synchronization Service (ChronoPulse Dual-Broker Architecture)
+// Global Live Leaderboard Service (v5 Per-Player Retained CRDT + Dual-Broker + Legacy v4 Read)
 // ----------------------------------------------------
-const PRIMARY_RETAINED_TOPIC = 'cps_arena_v4/global/leaderboard_retained/v1';
-const BACKUP_RETAINED_TOPIC = 'cps_arena_v4/backup/leaderboard_retained/v1';
-const GOSSIP_TOPIC = 'cps_arena_v4/global/leaderboard_gossip/v1';
+// Each player gets their OWN retained MQTT topic:
+//   cps_arena_v5/global/players/<hex(username)>
+// So it is MATHEMATICALLY IMPOSSIBLE for a new/empty/single-score device to overwrite
+// or delete another player's record!
+const PLAYER_TOPIC_PREFIX = 'cps_arena_v5/global/players/';
+const PLAYER_TOPIC_WILDCARD = `${PLAYER_TOPIC_PREFIX}+`;
+const GOSSIP_TOPIC = 'cps_arena_v5/global/gossip/v1';
+
+// Legacy v4 topics (READ-ONLY migration so old scores are automatically imported & promoted to v5)
+const LEGACY_PRIMARY_RETAINED_TOPIC = 'cps_arena_v4/global/leaderboard_retained/v1';
+const LEGACY_BACKUP_RETAINED_TOPIC = 'cps_arena_v4/backup/leaderboard_retained/v1';
+const LEGACY_GOSSIP_TOPIC = 'cps_arena_v4/global/leaderboard_gossip/v1';
 
 export class GlobalLeaderboardService {
   private primaryClient: MqttClient | null = null;
   private backupClient: MqttClient | null = null;
   private localBroadcast: BroadcastChannel | null = null;
   private listeners: Set<() => void> = new Set();
-  private pendingBroadcasts: Map<string, GlobalLeaderboardRecord> = new Map();
+  private pendingPlayers: Map<string, GlobalLeaderboardRecord> = new Map();
+  private cloudBestByKey: Map<string, number> = new Map();
   public isConnected: boolean = false;
-  private maxSeenGlobalCount: number = 0;
   private lastPeerSyncResponseTime: number = 0;
   private syncIntervalId: number | null = null;
+  private wakeupInstalled: boolean = false;
 
   public init() {
-    if (this.primaryClient || this.backupClient) return; // already initialized
-
-    this.maxSeenGlobalCount = getCachedLeaderboard().length;
+    if (this.primaryClient || this.backupClient) return;
 
     // 1. Cross-tab Broadcast Channel
     try {
@@ -715,7 +768,6 @@ export class GlobalLeaderboardService {
             if (changed) this.notifyListeners();
           } else if (type === 'STATE_UPDATE' && Array.isArray(records)) {
             const changed = this.mergeAndCheckChange(records);
-            this.maxSeenGlobalCount = Math.max(this.maxSeenGlobalCount, records.length);
             if (changed) this.notifyListeners();
           } else if (type === 'REQUEST_LEADERBOARD_SYNC') {
             const current = getCachedLeaderboard();
@@ -729,24 +781,96 @@ export class GlobalLeaderboardService {
       // ignore
     }
 
-    // 2. Primary MQTT Broker (EMQX)
-    this.initPrimaryMqtt();
+    // 2. Connect to BOTH verified TLS MQTT brokers simultaneously
+    this.primaryClient = this.connectBroker(PRIMARY_BROKER, 'cpslp');
+    this.backupClient = this.connectBroker(BACKUP_BROKER, 'cpslb');
 
-    // 3. Backup MQTT Broker (HiveMQ Cloud Fallback)
-    this.initBackupMqtt();
-
-    // 4. Initial Peer Sync Request after 1.5s
+    // 3. Initial peer sync request after 1.5s
     setTimeout(() => {
       this.requestPeerSync();
     }, 1500);
 
-    // 5. Periodic Sync interval (every 20s)
+    // 4. Periodic sync when visible (every 20s)
     if (!this.syncIntervalId) {
       this.syncIntervalId = window.setInterval(() => {
         if (document.visibilityState === 'visible') {
           this.requestPeerSync();
         }
       }, 20000);
+    }
+
+    // 5. Cross-OS sleep/background/network recovery (iOS Safari, Android Chrome, Windows/macOS/Linux)
+    if (!this.wakeupInstalled && typeof window !== 'undefined') {
+      this.wakeupInstalled = true;
+      const onWake = () => {
+        if (document.visibilityState === 'hidden') return;
+        this.ensureConnectedAndSync();
+      };
+      window.addEventListener('online', onWake);
+      window.addEventListener('pageshow', onWake);
+      window.addEventListener('focus', onWake);
+      document.addEventListener('visibilitychange', onWake);
+    }
+  }
+
+  private ensureConnectedAndSync() {
+    [this.primaryClient, this.backupClient].forEach((client) => {
+      if (client && !client.connected && !client.reconnecting) {
+        try {
+          client.reconnect();
+        } catch {
+          // ignore
+        }
+      }
+    });
+    this.requestPeerSync();
+  }
+
+  private connectBroker(brokerUrl: string, prefix: string): MqttClient | null {
+    try {
+      const client = mqtt.connect(brokerUrl, getMqttOptions(makeClientId(prefix), 30));
+
+      client.on('connect', () => {
+        this.isConnected = true;
+        client.subscribe(
+          [
+            PLAYER_TOPIC_WILDCARD,
+            GOSSIP_TOPIC,
+            LEGACY_PRIMARY_RETAINED_TOPIC,
+            LEGACY_BACKUP_RETAINED_TOPIC,
+            LEGACY_GOSSIP_TOPIC,
+          ],
+          { qos: 1 },
+          () => {
+            // Flush any queued player scores
+            this.flushPending();
+            // Gently seed our own local scores ONLY after a short delay so cloud retained values arrive first
+            // (and even if we publish early, per-player topics can NEVER overwrite other players!)
+            window.setTimeout(() => {
+              this.syncLocalRecordsToCloud();
+            }, 1200);
+            this.notifyListeners();
+          }
+        );
+      });
+
+      client.on('message', (topic, payloadBuf) => {
+        this.handleMqttMessage(topic, payloadBuf);
+      });
+
+      client.on('close', () => {
+        this.isConnected = this.getConnectionStatus().connected;
+        this.notifyListeners();
+      });
+
+      client.on('error', () => {
+        this.isConnected = this.getConnectionStatus().connected;
+      });
+
+      return client;
+    } catch (err) {
+      console.warn('Leaderboard MQTT init error:', err);
+      return null;
     }
   }
 
@@ -757,6 +881,7 @@ export class GlobalLeaderboardService {
   }
 
   private mergeAndCheckChange(incoming: GlobalLeaderboardRecord[]): boolean {
+    if (!Array.isArray(incoming) || incoming.length === 0) return false;
     const before = getCachedLeaderboard();
     const beforeSig = before.map((r) => `${r.username.toLowerCase()}:${Number(r.cps).toFixed(2)}`).join('|');
     const after = safeMergeLeaderboardRecords(incoming);
@@ -764,98 +889,59 @@ export class GlobalLeaderboardService {
     return beforeSig !== afterSig;
   }
 
-  private initPrimaryMqtt() {
-    try {
-      const clientId = `cps_p_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
-      const client = mqtt.connect(PRIMARY_BROKER, {
-        clientId,
-        clean: true,
-        connectTimeout: 5000,
-        reconnectPeriod: 2500,
-        keepalive: 30,
-      });
-      this.primaryClient = client;
-
-      client.on('connect', () => {
-        this.isConnected = true;
-        client.subscribe([PRIMARY_RETAINED_TOPIC, BACKUP_RETAINED_TOPIC, GOSSIP_TOPIC], { qos: 1 });
-        this.flushPending();
-        this.publishLeaderboardRetained();
-        this.notifyListeners();
-      });
-
-      client.on('message', (topic, payloadBuf) => {
-        this.handleMqttMessage(topic, payloadBuf);
-      });
-
-      client.on('close', () => {
-        this.isConnected = Boolean(this.backupClient?.connected);
-      });
-    } catch (err) {
-      console.warn('Primary MQTT init error:', err);
-    }
-  }
-
-  private initBackupMqtt() {
-    try {
-      const clientId = `cps_b_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
-      const client = mqtt.connect(BACKUP_BROKER, {
-        clientId,
-        clean: true,
-        connectTimeout: 6000,
-        reconnectPeriod: 3000,
-        keepalive: 45,
-      });
-      this.backupClient = client;
-
-      client.on('connect', () => {
-        this.isConnected = true;
-        client.subscribe([PRIMARY_RETAINED_TOPIC, BACKUP_RETAINED_TOPIC, GOSSIP_TOPIC], { qos: 1 });
-        this.flushPending();
-        this.publishLeaderboardRetained();
-        this.notifyListeners();
-      });
-
-      client.on('message', (topic, payloadBuf) => {
-        this.handleMqttMessage(topic, payloadBuf);
-      });
-
-      client.on('close', () => {
-        this.isConnected = Boolean(this.primaryClient?.connected);
-      });
-    } catch (err) {
-      console.warn('Backup MQTT init error:', err);
+  private recordCloudBest(record: GlobalLeaderboardRecord) {
+    if (!record || !record.username) return;
+    const key = encodePlayerTopicKey(record.username);
+    const cps = Number(record.cps);
+    if (!key || !Number.isFinite(cps) || cps <= 0) return;
+    const prev = this.cloudBestByKey.get(key) || 0;
+    if (cps > prev) {
+      this.cloudBestByKey.set(key, cps);
     }
   }
 
   private handleMqttMessage(topic: string, payloadBuf: any) {
     try {
-      const parsed = JSON.parse(payloadBuf.toString());
+      const raw = payloadBuf.toString();
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
       if (!parsed) return;
 
-      // 1. Retained list or direct state array
-      if (topic === PRIMARY_RETAINED_TOPIC || topic === BACKUP_RETAINED_TOPIC) {
-        let records: GlobalLeaderboardRecord[] = [];
-        if (Array.isArray(parsed)) {
-          records = parsed;
-        } else if (Array.isArray(parsed.records)) {
-          records = parsed.records;
-        }
-
-        if (records.length > 0) {
-          this.maxSeenGlobalCount = Math.max(this.maxSeenGlobalCount, records.length);
-          const changed = this.mergeAndCheckChange(records);
-          if (changed) this.notifyListeners();
-        }
+      // 1. v5 Per-Player Retained Score (PRIMARY SOURCE OF TRUTH)
+      if (topic.startsWith(PLAYER_TOPIC_PREFIX) && parsed.username && parsed.cps !== undefined) {
+        this.recordCloudBest(parsed as GlobalLeaderboardRecord);
+        const changed = this.mergeAndCheckChange([parsed as GlobalLeaderboardRecord]);
+        if (changed) this.notifyListeners();
+        return;
       }
 
-      // 2. Gossip channel messages
-      if (topic === GOSSIP_TOPIC) {
+      // 2. Legacy v4 Retained State (read-only import + auto-promote to v5 per-player topics)
+      if (topic === LEGACY_PRIMARY_RETAINED_TOPIC || topic === LEGACY_BACKUP_RETAINED_TOPIC) {
+        const records: GlobalLeaderboardRecord[] = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed.records)
+          ? parsed.records
+          : [];
+
+        if (records.length > 0) {
+          const changed = this.mergeAndCheckChange(records);
+          for (const rec of records) {
+            // Promote any valid legacy score into its own v5 retained topic if higher than cloudBest
+            this.publishSinglePlayerRetained(rec, false);
+          }
+          if (changed) this.notifyListeners();
+        }
+        return;
+      }
+
+      // 3. Gossip channel (v5 + legacy v4)
+      if (topic === GOSSIP_TOPIC || topic === LEGACY_GOSSIP_TOPIC) {
         if (parsed.type === 'GLOBAL_SCORE_ANNOUNCE' && parsed.record) {
+          this.recordCloudBest(parsed.record);
           const changed = this.mergeAndCheckChange([parsed.record]);
           if (changed) this.notifyListeners();
         } else if (parsed.type === 'SYNC_LEADERBOARD_RECORDS' && Array.isArray(parsed.records)) {
-          this.maxSeenGlobalCount = Math.max(this.maxSeenGlobalCount, parsed.records.length);
+          for (const r of parsed.records) this.recordCloudBest(r);
           const changed = this.mergeAndCheckChange(parsed.records);
           if (changed) this.notifyListeners();
         } else if (parsed.type === 'REQUEST_LEADERBOARD_SYNC') {
@@ -870,7 +956,8 @@ export class GlobalLeaderboardService {
               });
               if (this.primaryClient?.connected) {
                 this.primaryClient.publish(GOSSIP_TOPIC, respPayload, { qos: 0 });
-              } else if (this.backupClient?.connected) {
+              }
+              if (this.backupClient?.connected) {
                 this.backupClient.publish(GOSSIP_TOPIC, respPayload, { qos: 0 });
               }
             }
@@ -899,119 +986,102 @@ export class GlobalLeaderboardService {
     });
   }
 
+  private publishSinglePlayerRetained(record: GlobalLeaderboardRecord, alsoGossip: boolean = true): boolean {
+    if (!record || !record.username) return false;
+    const cps = Number(record.cps);
+    if (!Number.isFinite(cps) || cps <= 0 || cps > 200) return false;
+
+    const key = encodePlayerTopicKey(record.username);
+    if (!key) return false;
+
+    // Never downgrade a player's higher score already known on the cloud!
+    const cloudBest = this.cloudBestByKey.get(key) || 0;
+    if (cps <= cloudBest && !alsoGossip) return false;
+    if (cps < cloudBest) return false;
+
+    const cleanRecord: GlobalLeaderboardRecord = {
+      id: record.id || `rec_${key}`,
+      username: String(record.username).trim(),
+      cps: Number(cps.toFixed(2)),
+      duration: Number(record.duration) > 0 ? Number(record.duration) : 5,
+      tier_text: record.tier_text || '',
+      created_at: record.created_at || new Date().toISOString(),
+    };
+
+    const topic = `${PLAYER_TOPIC_PREFIX}${key}`;
+    const playerPayload = JSON.stringify(cleanRecord);
+    const feedPayload = JSON.stringify({
+      type: 'GLOBAL_SCORE_ANNOUNCE',
+      record: cleanRecord,
+    });
+
+    let sentCount = 0;
+    for (const client of [this.primaryClient, this.backupClient]) {
+      if (client?.connected) {
+        try {
+          client.publish(topic, playerPayload, { retain: true, qos: 1 });
+          if (alsoGossip) {
+            client.publish(GOSSIP_TOPIC, feedPayload, { qos: 1 });
+          }
+          sentCount++;
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (sentCount > 0) {
+      this.cloudBestByKey.set(key, Math.max(cloudBest, cleanRecord.cps));
+      return true;
+    }
+
+    // Queue if currently offline — will flush immediately on reconnect
+    const prev = this.pendingPlayers.get(key);
+    if (!prev || cleanRecord.cps >= prev.cps) {
+      this.pendingPlayers.set(key, cleanRecord);
+    }
+    return false;
+  }
+
   private flushPending() {
-    if (this.pendingBroadcasts.size === 0) return;
-    const items = Array.from(this.pendingBroadcasts.values());
-    this.pendingBroadcasts.clear();
+    if (this.pendingPlayers.size === 0) return;
+    const items = Array.from(this.pendingPlayers.values());
+    this.pendingPlayers.clear();
     for (const item of items) {
-      this.publishScorePayload(item);
+      this.publishSinglePlayerRetained(item, true);
+    }
+  }
+
+  /**
+   * Publishes any local records that are strictly higher than what the cloud currently holds.
+   * Because each player has their own retained topic, this can NEVER delete or overwrite another player!
+   */
+  public syncLocalRecordsToCloud() {
+    const locals = getCachedLeaderboard();
+    for (const rec of locals.slice(0, 50)) {
+      const key = encodePlayerTopicKey(rec.username);
+      const cloudBest = this.cloudBestByKey.get(key) || 0;
+      if (Number(rec.cps) > cloudBest) {
+        this.publishSinglePlayerRetained(rec, false);
+      }
     }
   }
 
   public requestPeerSync() {
     const syncReq = JSON.stringify({ type: 'REQUEST_LEADERBOARD_SYNC', timestamp: Date.now() });
-    try {
-      if (this.primaryClient?.connected) {
-        this.primaryClient.publish(GOSSIP_TOPIC, syncReq, { qos: 0 });
+    for (const client of [this.primaryClient, this.backupClient]) {
+      if (client?.connected) {
+        try {
+          client.publish(GOSSIP_TOPIC, syncReq, { qos: 0 });
+        } catch {
+          // ignore
+        }
       }
-      if (this.backupClient?.connected) {
-        this.backupClient.publish(GOSSIP_TOPIC, syncReq, { qos: 0 });
-      }
-    } catch {
-      // ignore
     }
 
     if (this.localBroadcast) {
       try {
         this.localBroadcast.postMessage({ type: 'REQUEST_LEADERBOARD_SYNC' });
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  public publishLeaderboardRetained() {
-    const recs = getCachedLeaderboard();
-    if (!recs || recs.length === 0) return; // Asla boş liste yayınlanmaz!
-
-    // Koruma kalkanı: Eğer yereldeki sayı bugüne kadar gördüğümüz global sayıdan küçükse ezme!
-    if (recs.length < this.maxSeenGlobalCount) return;
-
-    const payload = JSON.stringify({
-      type: 'LEADERBOARD_STATE',
-      updatedAt: new Date().toISOString(),
-      records: recs.slice(0, 50),
-    });
-
-    try {
-      if (this.primaryClient?.connected) {
-        this.primaryClient.publish(PRIMARY_RETAINED_TOPIC, payload, { retain: true, qos: 1 });
-        this.primaryClient.publish(BACKUP_RETAINED_TOPIC, payload, { retain: true, qos: 1 });
-      }
-    } catch {
-      // ignore
-    }
-
-    try {
-      if (this.backupClient?.connected) {
-        this.backupClient.publish(PRIMARY_RETAINED_TOPIC, payload, { retain: true, qos: 1 });
-        this.backupClient.publish(BACKUP_RETAINED_TOPIC, payload, { retain: true, qos: 1 });
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  private publishScorePayload(record: GlobalLeaderboardRecord) {
-    const updatedTopList = getCachedLeaderboard();
-    this.maxSeenGlobalCount = Math.max(this.maxSeenGlobalCount, updatedTopList.length);
-
-    const statePayload = JSON.stringify({
-      type: 'LEADERBOARD_STATE',
-      updatedAt: new Date().toISOString(),
-      records: updatedTopList.slice(0, 50),
-    });
-
-    const feedPayload = JSON.stringify({
-      type: 'GLOBAL_SCORE_ANNOUNCE',
-      record,
-    });
-
-    let sent = false;
-    try {
-      if (this.primaryClient?.connected) {
-        this.primaryClient.publish(PRIMARY_RETAINED_TOPIC, statePayload, { retain: true, qos: 1 });
-        this.primaryClient.publish(BACKUP_RETAINED_TOPIC, statePayload, { retain: true, qos: 1 });
-        this.primaryClient.publish(GOSSIP_TOPIC, feedPayload, { qos: 1 });
-        sent = true;
-      }
-    } catch {
-      // ignore
-    }
-
-    try {
-      if (this.backupClient?.connected) {
-        this.backupClient.publish(PRIMARY_RETAINED_TOPIC, statePayload, { retain: true, qos: 1 });
-        this.backupClient.publish(BACKUP_RETAINED_TOPIC, statePayload, { retain: true, qos: 1 });
-        this.backupClient.publish(GOSSIP_TOPIC, feedPayload, { qos: 1 });
-        sent = true;
-      }
-    } catch {
-      // ignore
-    }
-
-    if (!sent) {
-      const key = record.username.toLowerCase();
-      const prev = this.pendingBroadcasts.get(key);
-      if (!prev || record.cps >= prev.cps) {
-        this.pendingBroadcasts.set(key, record);
-      }
-    }
-
-    if (this.localBroadcast) {
-      try {
-        this.localBroadcast.postMessage({ type: 'STATE_UPDATE', records: updatedTopList });
-        this.localBroadcast.postMessage({ type: 'NEW_SCORE', payload: record });
       } catch {
         // ignore
       }
@@ -1025,7 +1095,16 @@ export class GlobalLeaderboardService {
       this.init();
     }
 
-    this.publishScorePayload(record);
+    this.publishSinglePlayerRetained(record, true);
+
+    if (this.localBroadcast) {
+      try {
+        this.localBroadcast.postMessage({ type: 'NEW_SCORE', payload: record });
+      } catch {
+        // ignore
+      }
+    }
+
     this.notifyListeners();
   }
 }

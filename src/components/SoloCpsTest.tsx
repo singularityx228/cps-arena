@@ -6,6 +6,7 @@ import { getEvaluation } from '../types';
 import { recordSoloScore } from '../lib/storage';
 import { sounds } from '../lib/sounds';
 import { globalLeaderboardService } from '../lib/realtime';
+import { getSupabaseClient } from '../lib/supabase';
 
 
 
@@ -143,18 +144,37 @@ export const SoloCpsTest: React.FC<SoloCpsTestProps> = ({
     setIsNewRecord(isNewHighScore);
     onUserUpdate(profile);
 
-    // Global real-time leaderboard broadcast across all devices
+    // Global real-time leaderboard broadcast across all devices (v5 per-player retained)
+    const cloudRecord = {
+      id: profile.id,
+      username: profile.username,
+      cps: finalCalculatedCps,
+      duration: selectedDuration,
+      tier_text: evalTier.text,
+      created_at: new Date().toISOString(),
+    };
     try {
-      globalLeaderboardService.broadcastScore({
-        id: profile.id,
-        username: profile.username,
-        cps: finalCalculatedCps,
-        duration: selectedDuration,
-        tier_text: evalTier.text,
-        created_at: new Date().toISOString(),
-      });
+      globalLeaderboardService.broadcastScore(cloudRecord);
     } catch (err) {
       console.warn('Leaderboard broadcast error:', err);
+    }
+
+    // Optional Supabase cloud sync when configured
+    try {
+      const client = getSupabaseClient();
+      if (client) {
+        client
+          .from('solo_scores')
+          .insert({
+            username: cloudRecord.username,
+            cps: cloudRecord.cps,
+            duration: cloudRecord.duration,
+            tier_text: cloudRecord.tier_text,
+          })
+          .then(() => {});
+      }
+    } catch {
+      // ignore if Supabase is not configured or table missing
     }
   };
 

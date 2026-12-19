@@ -5,7 +5,7 @@ import type { UserProfile, PlayerState, VersusMatch } from '../types';
 import { getEvaluation } from '../types';
 import { recordMatchResult } from '../lib/storage';
 import { sounds } from '../lib/sounds';
-import { UniversalMatchEngine } from '../lib/realtime';
+import { UniversalMatchEngine, globalLeaderboardService } from '../lib/realtime';
 
 interface VersusBattleRoomProps {
   match: VersusMatch;
@@ -384,6 +384,22 @@ export const VersusBattleRoom: React.FC<VersusBattleRoomProps> = ({
 
     const updated = recordMatchResult(outcome, myClicksRef.current, myFinalCps, matchDurationRef.current);
     onUserUpdate(updated);
+
+    // Broadcast finished 1v1 score to global per-player retained cloud leaderboard too
+    if (myFinalCps > 0 && !myTimedOut) {
+      try {
+        globalLeaderboardService.broadcastScore({
+          id: updated.id,
+          username: updated.username,
+          cps: myFinalCps,
+          duration: matchDurationRef.current,
+          tier_text: getEvaluation(myFinalCps).text,
+          created_at: new Date().toISOString(),
+        });
+      } catch {
+        // ignore
+      }
+    }
   };
 
   // Unified pointer handler (prevents mobile touch+mouse double counting & throttles live network updates)
